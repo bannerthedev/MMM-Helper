@@ -48,9 +48,10 @@ app.post('/auth/discord', async (req, res) => {
     const member = await guild.members.fetch(me.id).catch(() => null);
     if (!member) return res.status(403).json({ error: 'You need to be in the MMM Discord server to sign in.' });
 
-    console.log(`Sign-in: ${member.displayName} has roles [${rolesOf(member).join(', ')}]`);
+    const handle = member.user?.username || me.username; // the Discord username (banner1234), not the server nickname
+    console.log(`Sign-in: ${member.displayName} (@${handle}) has roles [${rolesOf(member).join(', ')}]`);
     const user = { userId: me.id, username: member.displayName || me.username, role: roleOf(member), roles: rolesOf(member),
-      avatar: member.displayAvatarURL({ extension: 'png', size: 128 }) };
+      avatar: member.displayAvatarURL({ extension: 'png', size: 128 }), handle };
     const c = newCode();
     codes.set(me.id, { code: c, expires: Date.now() + 5 * 60 * 1000, user });
     tries.delete(me.id);
@@ -329,7 +330,7 @@ client.on('interactionCreate', async (i) => {
 // ---------- teams: names, colors (Google Sheet) and Discord role tracking ----------
 // [full name, short name]. The bot understands BOTH everywhere (sheet rows, role names, the assignments channel).
 const TEAMS = [
-  ['ACID', 'ACID'], ['Get Hawked', 'HAWKED'], ['Party Hat Pirates', 'PHP'], ['Cursed Kats', 'CK'], ['FEAR', 'FEAR'], ['Ruthless', 'RL'],
+  ['ACID', 'ACID'], ['Get Hawked', 'HAWK'], ['Party Hat Pirates', 'PHP'], ['Cursed Kats', 'CK'], ['FEAR', 'FEAR'], ['Ruthless', 'RL'],
   ['Dare Devil', 'DD'], ['HOP', 'HOP'], ['Killer Dolphin', 'KD'], ['Yacer Yacer Yacer', 'YYY'], ['Faithfull Monkeys', 'FM'],
   ['Electronic Tree Troopers', 'ETT'], ['Angry Monkes', 'AM'], ['The European Monkeys', 'TEM'], ['Energy', 'NRG'], ['Zodiac', 'ZODI'],
   ['Zero Tolerance', 'ZT'], ['Gelato', 'GATO'], ['Suppression', 'SUP'], ['Overly Competitive Monkeys', 'OCM'], ['Speedy Monkeys Jay', 'SMJ'],
@@ -337,7 +338,8 @@ const TEAMS = [
   ['Varsity', 'VAR'], ['Fate', 'Fate']
 ];
 const normKey = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-const canonTeam = (name) => { if (!name) return name; const k = normKey(name); const t = TEAMS.find(([f, sh]) => normKey(f) === k || normKey(sh) === k); return t ? t[0] : name; };
+const ALIASES = { hawked: 'Get Hawked', gethawk: 'Get Hawked' }; // other spellings people type -> the real team (its short name is then HAWK)
+const canonTeam = (name) => { if (!name) return name; let k = normKey(name); if (ALIASES[k]) k = normKey(ALIASES[k]); const t = TEAMS.find(([f, sh]) => normKey(f) === k || normKey(sh) === k); return t ? t[0] : name; };
 
 function parseCsv(text) {
   const rows = []; let row = [], cur = '', q = false;
@@ -435,36 +437,57 @@ async function channelStandings() {
 // W/L come from the scores channel: every message is one match like "Pure 3-2 Energy" / "Pure 3 - 2 Energy" / "Pure vs Energy 3-2".
 // The team with the higher score gets the win, the other the loss. Falls back to the standings channel's W-L if nothing is readable.
 const SCORES_CHANNEL = () => process.env.SCORES_CHANNEL_ID || '1475485766850449489';
+// Finds two team names (full or short name) and a score pair like 5-3 anywhere in the text. The first number belongs to the first team named.
+function readMatch(text) {
+  const names = [];
+  for (const [full, short] of TEAMS) for (const n of new Set([full, short])) names.push([n, full]);
+  names.push(['HAWKED', 'Get Hawked']);
+  names.sort((x, y) => y[0].length - x[0].length); // longest first so "Get Hawked" wins over a shorter match
+  const found = [];
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const flat = text.replace(/[*_`~|>]/g, ' ');
+  for (const [n, full] of names) {
+    const re = new RegExp(`(?<![\\p{L}\\p{N}])${esc(n).replace(/\s+/g, '\\s+')}(?![\\p{L}\\p{N}])`, 'giu');
+    let m; while ((m = re.exec(flat))) found.push({ at: m.index, end: m.index + m[0].length, full });
+  }
+  found.sort((x, y) => x.at - y.at);
+  const teams = []; let last = -1;
+  for (const f of found) { if (f.at < last) continue; last = f.end; if (!teams.some(x => x.full === f.full)) teams.push(f); }
+  if (teams.length < 2) return null;
+  const sm = flat.match(/(?<![\d.])(\d{1,3})\s*(?:-|–|—|:|to)\s*(\d{1,3})(?![\d.])/i);
+  if (!sm) return null;
+  const sa = +sm[1], sb = +sm[2];
+  if (sa === sb) return null;
+  const [a, b] = teams;
+  return sa > sb ? { winner: a.full, loser: b.full } : { winner: b.full, loser: a.full };
+}
+let scoresInfo = null;
 async function channelScores() {
-  const ch = await client.channels.fetch(SCORES_CHANNEL()).catch(() => null);
-  if (!ch?.messages) throw new Error('The scores channel was not found (check SCORES_CHANNEL_ID and that the bot can read it).');
-  const res = new Map(); let unread = 0, matches = 0;
+  const ch = await client.channels.fetch(SCORES_CHANNEL()).catch((e) => { console.error('Scores channel fetch:', e.message); return null; });
+  if (!ch?.messages) throw new Error('The scores channel was not found (check SCORES_CHANNEL_ID and that the bot can see it).');
+  const res = new Map(); let unread = 0, matches = 0, total = 0; const samples = [];
   let before;
   for (let page = 0; page < 5; page++) { // up to 500 messages
     const msgs = await ch.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
     if (!msgs.size) break;
-    before = msgs.last().id;
+    before = msgs.last().id; total += msgs.size;
     for (const m of msgs.values()) {
       const embeds = m.embeds.map(e => [e.title, e.description, ...(e.fields || []).map(f => `${f.name} ${f.value}`)].filter(Boolean).join('\n')).join('\n');
-      const text = `${m.cleanContent}\n${embeds}`.replace(/[*_`~|>]/g, '');
-      let hit = false;
-      for (const raw of text.split(/\r?\n/)) {
-        const line = raw.replace(/^[^\p{L}\p{N}]+/u, '').trim();
-        let a, b, sa, sb, mm;
-        if ((mm = line.match(/^(.+?)\s+(\d+)\s*(?:-|–|:|to)\s*(\d+)\s+(.+?)$/i))) { a = mm[1]; sa = +mm[2]; sb = +mm[3]; b = mm[4]; }
-        else if ((mm = line.match(/^(.+?)\s+(?:vs\.?|v)\s+(.+?)[\s:,-]+(\d+)\s*(?:-|–|:|to)\s*(\d+)\s*$/i))) { a = mm[1]; b = mm[2]; sa = +mm[3]; sb = +mm[4]; }
-        if (!a) continue;
-        const ta = canonTeam(a.replace(/^.*?:\s*/, '').trim()), tb = canonTeam(b.trim());
-        if (!TEAMS.some(([n]) => normKey(n) === normKey(ta)) || !TEAMS.some(([n]) => normKey(n) === normKey(tb)) || sa === sb) continue;
-        const [w, l] = sa > sb ? [ta, tb] : [tb, ta];
-        for (const [n, k] of [[w, 'wins'], [l, 'losses']]) { const r = res.get(normKey(n)) || { wins: 0, losses: 0 }; r[k]++; res.set(normKey(n), r); }
-        hit = true; matches++; break; // one match per message
-      }
-      if (!hit && text.trim()) unread++;
+      const text = `${m.cleanContent}\n${embeds}`;
+      if (!text.trim()) continue;
+      let r = null;
+      for (const line of text.split(/\r?\n/)) { r = readMatch(line); if (r) break; }
+      if (!r) r = readMatch(text.replace(/\r?\n/g, ' '));
+      if (!r) { unread++; if (samples.length < 4) samples.push(text.replace(/\s+/g, ' ').slice(0, 120)); continue; }
+      for (const [n, k] of [[r.winner, 'wins'], [r.loser, 'losses']]) { const x = res.get(normKey(n)) || { wins: 0, losses: 0 }; x[k]++; res.set(normKey(n), x); }
+      matches++;
     }
     if (msgs.size < 100) break;
   }
-  console.log(`Scores channel: ${matches} matches read, ${unread} messages not understood`);
+  scoresInfo = { total, matches, unread, samples, at: Date.now() };
+  console.log(`Scores channel: read ${total} messages, ${matches} matches understood, ${unread} not understood`);
+  if (unread) console.log('Scores channel - examples I could not read:', JSON.stringify(samples));
+  if (!total) console.log('Scores channel: 0 messages visible. The bot needs View Channel + Read Message History in that channel.');
   return res;
 }
 async function sheetLogos() {
@@ -480,10 +503,11 @@ async function sheetLogos() {
 }
 async function loadStandings() {
   if (standCache.data && Date.now() - standCache.at < 60000) return standCache.data;
-  if (!process.env.STANDINGS_CHANNEL_ID) throw new Error('STANDINGS_CHANNEL_ID is not set on the bot (the channel with lines like "Pure 1-1- +2 Diff").');
   const guild = await client.guilds.fetch(GUILD_ID); await guild.roles.fetch();
   const logos = await sheetLogos().catch(e => { console.error('Standings logos:', e.message); return new Map(); });
-  const got = new Map((await channelStandings()).map(r => [normKey(r.name), r]));
+  const got = new Map(process.env.STANDINGS_CHANNEL_ID
+    ? (await channelStandings().catch(e => { console.error('Standings (diff) channel:', e.message); return []; })).map(r => [normKey(r.name), r])
+    : []); // total points (diff) are optional; wins and losses come from the scores channel
   const scores = await channelScores().catch(e => { console.error('Scores:', e.message); return new Map(); });
   const rows = TEAMS.map(([name, short]) => {
     const g = got.get(normKey(name)) || { wins: 0, losses: 0, points: 0 };
@@ -511,12 +535,26 @@ const DL_ROLES = ['caster', 'head caster', 'commentator', 'head commentator'];
 const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://mmm-helper-production.up.railway.app').replace(/\/+$/, '');
 const dlTokens = new Map(); // token -> { uid, expires }
 const roleIdByName = (n) => (ROLES.find(([name]) => name.toLowerCase() === n) || [])[1];
+const checkCommand = new SlashCommandBuilder().setName('scores-check').setDescription('Owner only: show what the bot reads from the scores channel').setDefaultMemberPermissions('0');
 const sendAppCommand = new SlashCommandBuilder().setName('send-app-message').setDescription('Post the MMM Officials App announcement')
   .addChannelOption(o => o.setName('channel').setDescription('Channel to post in (default: APP_MESSAGE_CHANNEL_ID)').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
   .setDefaultMemberPermissions('0'); // hidden from everyone except server admins; the bot also checks the user ID
 
 client.on('interactionCreate', async (i) => {
   try {
+    if (i.isChatInputCommand() && i.commandName === 'scores-check') {
+      if (i.user.id !== APP_OWNER) return i.reply({ content: 'You can’t use this command.', flags: MessageFlags.Ephemeral });
+      await i.deferReply({ flags: MessageFlags.Ephemeral });
+      standCache.at = 0;
+      let rows = [], err = '';
+      try { rows = await loadStandings(); } catch (e) { err = e.message; }
+      const s = scoresInfo;
+      const top = rows.slice(0, 6).map(r => `#${r.seed} ${r.short} ${r.wins}-${r.losses} (${r.points} pts)`).join('\n') || 'none';
+      return i.editReply(`**Scores channel:** <#${SCORES_CHANNEL()}>\n` +
+        (s ? `Read **${s.total}** messages -> **${s.matches}** understood, **${s.unread}** not understood.\n${s.samples.length ? 'Examples I could not read:\n' + s.samples.map(x => '> ' + x).join('\n') : ''}` : 'Could not read the channel (check the bot can see it).') +
+        `\n**Diff channel (points):** ${process.env.STANDINGS_CHANNEL_ID ? `<#${process.env.STANDINGS_CHANNEL_ID}>` : 'NOT SET - add STANDINGS_CHANNEL_ID on Railway to get total points'}\n` +
+        (err ? `**Error:** ${err}\n` : '') + `**Top of the standings now:**\n${top}`);
+    }
     if (i.isChatInputCommand() && i.commandName === 'send-app-message') {
       if (i.user.id !== APP_OWNER) return i.reply({ content: 'You can’t use this command.', flags: MessageFlags.Ephemeral });
       const ch = i.options.getChannel('channel') || (process.env.APP_MESSAGE_CHANNEL_ID ? await client.channels.fetch(process.env.APP_MESSAGE_CHANNEL_ID).catch(() => null) : null);
@@ -647,7 +685,7 @@ app.post('/preset/set', needKey, async (req, res) => {
 client.once('ready', async () => {
   console.log(`Bot online as ${client.user.tag}`);
   console.log(`Google config: client id starts ${envClean('GOOGLE_CLIENT_ID').slice(0, 12)}... | secret length ${envClean('GOOGLE_CLIENT_SECRET').length} | refresh token length ${refreshTokenClean().length} (starts "${refreshTokenClean().slice(0, 4)}")`);
-  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message'); }
+  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON(), checkCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message, /scores-check'); }
   catch (e) { console.error('Could not register /line-up:', e.message); }
   getTeams(true).catch((e) => console.error('Teams:', e.message)); setInterval(() => getTeams(true).catch(() => {}), 10 * 60 * 1000);
   const server = app.listen(PORT, () => console.log(`API on :${PORT}`));
