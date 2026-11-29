@@ -6,7 +6,7 @@ const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@disco
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
-const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType } = require('discord.js');
+const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
 const { parseMatchText, extractTimes } = require('./matchParser');
 
 const { DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, GUILD_ID, BOT_API_KEY, PORT = 3000 } = process.env;
@@ -561,7 +561,9 @@ client.on('interactionCreate', async (i) => {
       if (!ch?.send) return i.reply({ content: 'Pick a channel in the command, or set APP_MESSAGE_CHANNEL_ID on the bot.', flags: MessageFlags.Ephemeral });
       const pingIds = ['head caster', 'caster', 'head commentator', 'commentator'].map(roleIdByName).filter(Boolean);
       const pings = pingIds.map(r => `<@&${r}>`).join(' ');
-      const main = new EmbedBuilder().setColor(APP_COLOR).setDescription(
+      // Components V2: one container (looks like an embed, with the #00b0fc bar) that holds the text AND the button. Role pings inside it really ping.
+      const container = new ContainerBuilder().setAccentColor(APP_COLOR)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
 `# <:MMMSZN11:1575380922537214042>  MMMOFFICIALS APP
 ${pings || '@Head Caster @Caster @Head Commentator @Commentator'}
 
@@ -574,14 +576,15 @@ We’re introducing the MMMOfficials App! This app includes the tools and resour
 • Support for other operating systems may come in the future
 
 ## 📥 HOW TO DOWNLOAD
-Click the button in the message below to receive a link to download the MMM Officials App.
+Click the button below to receive a link to download the MMM Officials App.
 
-If you're a caster, make sure to download and set up the app before your next cast. All casters are expected to have it ready to use!`);
-      const dl = new EmbedBuilder().setColor(APP_COLOR).setDescription(
+If you're a caster, make sure to download and set up the app before your next cast. All casters are expected to have it ready to use!`))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
 `## 📥 MMM Officials App
-Click below to get a one-time download link. Requires Caster, Commentator, Referee, Board, or Directorate.`);
-      const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dl_app').setLabel('Click to download Official App').setStyle(ButtonStyle.Primary));
-      await ch.send({ content: pings || undefined, embeds: [main, dl], components: [row], allowedMentions: { roles: pingIds } });
+Click below to get a one-time download link. Requires Caster, Head Caster, Commentator, or Head Commentator.`))
+        .addActionRowComponents(new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('dl_app').setLabel('Click to download Official App').setStyle(ButtonStyle.Primary)));
+      await ch.send({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { roles: pingIds } });
       return i.reply({ content: `Posted in <#${ch.id}>.`, flags: MessageFlags.Ephemeral });
     }
     if (i.isButton() && i.customId === 'dl_app') {
