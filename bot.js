@@ -6,7 +6,7 @@ const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@disco
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
-const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
+const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, PermissionFlagsBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
 const { parseMatchText, extractTimes } = require('./matchParser');
 
 const { DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, GUILD_ID, BOT_API_KEY, PORT = 3000 } = process.env;
@@ -32,6 +32,16 @@ const needKey = (req, res, next) => {
 const app = express();
 app.use(express.json());
 app.get('/health', (req, res) => res.json({ ok: true }));
+
+// ---------- Auto Ref PC app: one-time room-code queue ----------
+// The Windows app polls /autoref/next using the same BOT_API_KEY.
+const autoRefQueue = [];
+const AUTOREF_QUEUE_LIMIT = 10;
+app.get('/autoref/next', needKey, (req, res) => {
+  const item = autoRefQueue.shift(); // deliver each room code once
+  if (!item) return res.json({ code: null });
+  res.json(item);
+});
 
 // ---------- sign-in: the app sends the Discord OAuth code, the bot DMs a sign-in code ----------
 app.post('/auth/discord', async (req, res) => {
@@ -540,8 +550,28 @@ const sendAppCommand = new SlashCommandBuilder().setName('send-app-message').set
   .addChannelOption(o => o.setName('channel').setDescription('Channel to post in (default: APP_MESSAGE_CHANNEL_ID)').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
   .setDefaultMemberPermissions('0'); // hidden from everyone except server admins; the bot also checks the user ID
 
+// /autoref code — only Discord members with Administrator permission can submit a room code.
+const autoRefCommand = new SlashCommandBuilder().setName('autoref').setDescription('Send a Gorilla Tag room code to the Auto Ref PC app')
+  .addSubcommand(sub => sub.setName('code').setDescription('Send a room code to the connected Auto Ref app')
+    .addStringOption(o => o.setName('room_code').setDescription('The Gorilla Tag room code').setRequired(true).setMaxLength(80)))
+  .setDefaultMemberPermissions(PermissionFlagsBits.Administrator);
+
 client.on('interactionCreate', async (i) => {
   try {
+    if (i.isChatInputCommand() && i.commandName === 'autoref' && i.options.getSubcommand() === 'code') {
+      // Double-check permissions in code as well as hiding the command from non-admins in Discord.
+      if (!i.memberPermissions?.has(PermissionFlagsBits.Administrator))
+        return i.reply({ content: 'You need the **Administrator** permission to use this command.', flags: MessageFlags.Ephemeral });
+
+      const roomCode = i.options.getString('room_code', true).trim();
+      if (roomCode.length < 3 || roomCode.length > 80 || /[\r\n]/.test(roomCode))
+        return i.reply({ content: 'Please enter a valid room code (3–80 characters).', flags: MessageFlags.Ephemeral });
+      if (autoRefQueue.length >= AUTOREF_QUEUE_LIMIT)
+        return i.reply({ content: 'The Auto Ref queue is full. Wait for the PC app to receive a room code, then try again.', flags: MessageFlags.Ephemeral });
+
+      autoRefQueue.push({ code: roomCode, requestedBy: i.user.username, requestedById: i.user.id, queuedAt: new Date().toISOString() });
+      return i.reply({ content: `**Auto Ref room code queued!**\n\nThe connected PC application will receive the room code shortly.`, flags: MessageFlags.Ephemeral });
+    }
     if (i.isChatInputCommand() && i.commandName === 'scores-check') {
       if (i.user.id !== APP_OWNER) return i.reply({ content: 'You can’t use this command.', flags: MessageFlags.Ephemeral });
       await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -688,7 +718,7 @@ app.post('/preset/set', needKey, async (req, res) => {
 client.once('ready', async () => {
   console.log(`Bot online as ${client.user.tag}`);
   console.log(`Google config: client id starts ${envClean('GOOGLE_CLIENT_ID').slice(0, 12)}... | secret length ${envClean('GOOGLE_CLIENT_SECRET').length} | refresh token length ${refreshTokenClean().length} (starts "${refreshTokenClean().slice(0, 4)}")`);
-  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON(), checkCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message, /scores-check'); }
+  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON(), checkCommand.toJSON(), autoRefCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message, /scores-check, /autoref code'); }
   catch (e) { console.error('Could not register /line-up:', e.message); }
   getTeams(true).catch((e) => console.error('Teams:', e.message)); setInterval(() => getTeams(true).catch(() => {}), 10 * 60 * 1000);
   const server = app.listen(PORT, () => console.log(`API on :${PORT}`));
