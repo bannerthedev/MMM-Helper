@@ -21,6 +21,7 @@ const rolesOf = (member) => ROLES.filter(([name, id]) =>
   member.roles.cache.has(id) || member.roles.cache.some(r => r.name.trim().toLowerCase() === name.toLowerCase())).map(([name]) => name); // every role they hold, in ROLES order
 const roleOf = (member) => rolesOf(member)[0] || 'Member';
 const hasRole = (member, names) => rolesOf(member).some(r => names.includes(r.toLowerCase()));
+const CHECKER = ['checker', 'head checker'];
 const CASTER = ['caster', 'head caster'], COMMENTATOR = ['commentator', 'head commentator'];
 
 const needKey = (req, res, next) => {
@@ -650,7 +651,7 @@ app.post('/checker/send', needKey, async (req, res) => {
     const phaseName = phase === 'after' ? 'After Checks' : 'Before Checks';
     const guild = await client.guilds.fetch(GUILD_ID);
     const me = userId ? await guild.members.fetch(String(userId)).catch(() => null) : null;
-    if (!me || !hasRole(me, CASTER)) return res.status(403).json({ error: 'Checker Tools are only for Head Casters and Casters.' });
+    if (!me || !hasRole(me, CHECKER)) return res.status(403).json({ error: 'Checker Tools are only for Checkers and Head Checkers.' });
     if (!/^\d{15,22}$/.test(String(targetId || ''))) return res.status(400).json({ error: 'Enter the Discord ID of the player (numbers only).' });
     if (!['steam', 'quest'].includes(platform)) return res.status(400).json({ error: 'Pick Steam or Quest.' });
     const questUrl = process.env.QUEST_CHECKER_URL;
