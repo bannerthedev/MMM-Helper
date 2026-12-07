@@ -691,20 +691,35 @@ app.get('/checker/result', needKey, (req, res) => {
   if (!c || c.requester !== String(req.query.userId || '')) return res.status(404).json({ error: 'No such check.' });
   res.json({ status: c.report ? 'done' : 'waiting', report: c.report, phase: c.phase });
 });
-// Public link in the DM: the checker program is attached to the GitHub release as MMMAutoChecker.exe
+// Public link in the DM: the checker program is attached to the GitHub release as MMMAutoChecker.exe.
+// The link opens a page that stays open and explains what is happening; the file itself comes from /checker/exe/file.
+const chkPage = (body) => `<body style="font-family:sans-serif;background:#080c14;color:#fff;text-align:center;padding:80px 20px">${body}</body>`;
 app.get('/checker/exe', async (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
+  let found = false;
+  try { found = (await latestRelease()).assets.some(a => /autochecker.*\.exe$/i.test(a.name)); } catch (e) { console.error('/checker/exe release lookup:', e.message); }
+  console.log(`/checker/exe page opened (${req.method}) - file ${found ? 'found' : 'MISSING'} on the latest release`);
+  if (!found) return res.status(404).send(chkPage('<h2>The MMM Auto Checker is not available yet</h2><p>The latest release has no MMMAutoChecker.exe. Tell the official who sent you this.</p>'));
+  res.send(chkPage(`<h2>Your MMM Auto Checker download is starting…</h2>
+<p>If nothing happens in a few seconds, <a style="color:#00b0fc" href="/checker/exe/file">click here to download it</a>.</p>
+<p style="color:#9aa4b5;max-width:560px;margin:24px auto">Your browser or Windows may warn about this file because it is new and asks for administrator rights. In Chrome/Edge choose <b>Keep</b> (or the ⋯ menu → Keep), and if Windows SmartScreen appears choose <b>More info → Run anyway</b>.</p>
+<script>setTimeout(function(){location.href='/checker/exe/file'},800)</script>`));
+});
+app.get('/checker/exe/file', async (req, res) => {
+  console.log(`/checker/exe/file requested (${req.method})`);
   try {
     const { assets } = await latestRelease();
     const asset = assets.find(a => /autochecker.*\.exe$/i.test(a.name));
-    if (!asset) return res.status(404).send('The checker is not available yet (the latest release has no MMMAutoChecker.exe). Tell the caster.');
+    if (!asset) return res.status(404).send('The latest release has no MMMAutoChecker.exe attached.');
     if (req.method === 'HEAD') return res.status(200).end();
-    const first = await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'manual' });
-    const loc = first.headers.get('location');
-    if (first.status >= 300 && first.status < 400 && loc) return res.redirect(302, loc);
-    const r = first.ok ? first : await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'follow' });
+    // streamed straight through this server (no redirect to another site, which some browsers/networks block)
+    const r = await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'follow' });
+    if (!r.ok) { console.error('/checker/exe: GitHub answered', r.status); return res.status(500).send(`Could not download (GitHub said ${r.status}). Tell the official.`); }
     res.setHeader('Content-Type', 'application/octet-stream'); res.setHeader('Content-Disposition', 'attachment; filename="MMMAutoChecker.exe"');
-    Readable.fromWeb(r.body).pipe(res);
-  } catch (e) { if (!res.headersSent) res.status(500).send('Download failed: ' + e.message); }
+    res.setHeader('Content-Encoding', 'identity'); res.setHeader('Cache-Control', 'no-store');
+    if (asset.size) res.setHeader('Content-Length', asset.size);
+    Readable.fromWeb(r.body).on('error', e => { console.error('/checker/exe stream:', e.message); res.destroy(); }).pipe(res);
+  } catch (e) { console.error('/checker/exe:', e.message); if (!res.headersSent) res.status(500).send('Download failed: ' + e.message); }
 });
 
 // ---------- casting mod: only MMM Officials can get it, and it is never a file you can copy ----------
