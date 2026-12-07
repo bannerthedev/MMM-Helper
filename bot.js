@@ -6,7 +6,7 @@ const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@disco
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
-const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, PermissionFlagsBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
+const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
 const { parseMatchText, extractTimes } = require('./matchParser');
 
 const { DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, GUILD_ID, BOT_API_KEY, PORT = 3000 } = process.env;
@@ -32,16 +32,6 @@ const needKey = (req, res, next) => {
 const app = express();
 app.use(express.json());
 app.get('/health', (req, res) => res.json({ ok: true }));
-
-// ---------- Auto Ref PC app: one-time room-code queue ----------
-// The Windows app polls /autoref/next using the same BOT_API_KEY.
-const autoRefQueue = [];
-const AUTOREF_QUEUE_LIMIT = 10;
-app.get('/autoref/next', needKey, (req, res) => {
-  const item = autoRefQueue.shift(); // deliver each room code once
-  if (!item) return res.json({ code: null });
-  res.json(item);
-});
 
 // ---------- sign-in: the app sends the Discord OAuth code, the bot DMs a sign-in code ----------
 app.post('/auth/discord', async (req, res) => {
@@ -550,28 +540,8 @@ const sendAppCommand = new SlashCommandBuilder().setName('send-app-message').set
   .addChannelOption(o => o.setName('channel').setDescription('Channel to post in (default: APP_MESSAGE_CHANNEL_ID)').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
   .setDefaultMemberPermissions('0'); // hidden from everyone except server admins; the bot also checks the user ID
 
-// /autoref code — only Discord members with Administrator permission can submit a room code.
-const autoRefCommand = new SlashCommandBuilder().setName('autoref').setDescription('Send a Gorilla Tag room code to the Auto Ref PC app')
-  .addSubcommand(sub => sub.setName('code').setDescription('Send a room code to the connected Auto Ref app')
-    .addStringOption(o => o.setName('room_code').setDescription('The Gorilla Tag room code').setRequired(true).setMaxLength(80)))
-  .setDefaultMemberPermissions(PermissionFlagsBits.Administrator);
-
 client.on('interactionCreate', async (i) => {
   try {
-    if (i.isChatInputCommand() && i.commandName === 'autoref' && i.options.getSubcommand() === 'code') {
-      // Double-check permissions in code as well as hiding the command from non-admins in Discord.
-      if (!i.memberPermissions?.has(PermissionFlagsBits.Administrator))
-        return i.reply({ content: 'You need the **Administrator** permission to use this command.', flags: MessageFlags.Ephemeral });
-
-      const roomCode = i.options.getString('room_code', true).trim();
-      if (roomCode.length < 3 || roomCode.length > 80 || /[\r\n]/.test(roomCode))
-        return i.reply({ content: 'Please enter a valid room code (3–80 characters).', flags: MessageFlags.Ephemeral });
-      if (autoRefQueue.length >= AUTOREF_QUEUE_LIMIT)
-        return i.reply({ content: 'The Auto Ref queue is full. Wait for the PC app to receive a room code, then try again.', flags: MessageFlags.Ephemeral });
-
-      autoRefQueue.push({ code: roomCode, requestedBy: i.user.username, requestedById: i.user.id, queuedAt: new Date().toISOString() });
-      return i.reply({ content: `**Auto Ref room code queued!**\n\nThe connected PC application will receive the room code shortly.`, flags: MessageFlags.Ephemeral });
-    }
     if (i.isChatInputCommand() && i.commandName === 'scores-check') {
       if (i.user.id !== APP_OWNER) return i.reply({ content: 'You can’t use this command.', flags: MessageFlags.Ephemeral });
       await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -669,6 +639,73 @@ app.get('/dl/:token/file', async (req, res) => {
   } catch (e) { console.error('/dl:', e.message); if (!res.headersSent) res.status(500).send('Download failed: ' + e.message); }
 });
 
+// ---------- Checker Tools: casters send a player the MMM Auto Checker, the report comes back to the caster's app ----------
+// Casters/Head Casters only. The player is told exactly what the checker does, runs it themselves as admin, and enters the code from the DM.
+const checks = new Map(); // code -> { target, requester, platform, expires, report }
+const newCheckCode = () => crypto.randomBytes(4).toString('hex').toUpperCase();
+app.post('/checker/send', needKey, async (req, res) => {
+  try {
+    const { userId, targetId, platform } = req.body || {};
+    const phase = (req.body || {}).phase === 'after' ? 'after' : 'before';
+    const phaseName = phase === 'after' ? 'After Checks' : 'Before Checks';
+    const guild = await client.guilds.fetch(GUILD_ID);
+    const me = userId ? await guild.members.fetch(String(userId)).catch(() => null) : null;
+    if (!me || !hasRole(me, CASTER)) return res.status(403).json({ error: 'Checker Tools are only for Head Casters and Casters.' });
+    if (!/^\d{15,22}$/.test(String(targetId || ''))) return res.status(400).json({ error: 'Enter the Discord ID of the player (numbers only).' });
+    if (!['steam', 'quest'].includes(platform)) return res.status(400).json({ error: 'Pick Steam or Quest.' });
+    const questUrl = process.env.QUEST_CHECKER_URL;
+    if (platform === 'quest' && !questUrl) return res.status(400).json({ error: 'The Quest checker is not available yet.' });
+    const user = await client.users.fetch(String(targetId)).catch(() => null);
+    if (!user) return res.status(404).json({ error: 'No Discord user with that ID.' });
+    for (const [k, v] of checks) if (v.expires < Date.now()) checks.delete(k);
+    const code = newCheckCode();
+    const text = platform === 'quest'
+      ? `**MMM Auto Checker - ${phaseName}**\nPlease download this on your headset and run it.\nYour check code: **${code}**`
+      : `**MMM Auto Checker - ${phaseName}**\nPlease download this and run it. It needs to be run as administrator.\nYour check code: **${code}** (the program will ask for it).\nIt lists the Gorilla Tag mods/plugins, injectors and programs on your PC and shows you exactly what it will send before it sends anything.`;
+    const url = platform === 'quest' ? questUrl : `${PUBLIC_URL}/checker/exe`;
+    const container = new ContainerBuilder().setAccentColor(0x00b0fc)
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(text))
+      .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+      .addActionRowComponents(new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(platform === 'quest' ? 'Download for Quest' : 'Download MMMAutoChecker.exe').setStyle(ButtonStyle.Link).setURL(url)));
+    try { await user.send({ flags: MessageFlags.IsComponentsV2, components: [container] }); }
+    catch { return res.status(502).json({ error: `Couldn't DM ${user.username} (their DMs are closed). Ask them to open DMs from server members, then send again.` }); }
+    checks.set(code, { target: user.id, requester: String(userId), platform, phase, expires: Date.now() + 2 * 60 * 60 * 1000, report: null });
+    console.log(`Checker sent to ${user.username} by ${me.user.username} (${platform})`);
+    res.json({ code, username: user.username, phase });
+  } catch (e) { console.error('/checker/send', e); res.status(500).json({ error: e.message }); }
+});
+app.get('/checker/info', (req, res) => { const c = checks.get(String(req.query.code || '').toUpperCase()); if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired).' }); res.json({ phase: c.phase === 'after' ? 'After Checks' : 'Before Checks' }); });
+// The player's program uploads its report here with the code from the DM. The code works once.
+app.post('/checker/report', express.text({ type: '*/*', limit: '6mb' }), (req, res) => {
+  const code = String(req.query.code || '').toUpperCase();
+  const c = checks.get(code);
+  if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired). Ask the caster to send a new one.' });
+  if (c.report) return res.status(409).json({ error: 'That code was already used.' });
+  c.report = String(req.body || '').slice(0, 5_000_000); c.at = Date.now();
+  console.log(`Checker report received (${c.report.length} chars)`);
+  res.json({ ok: true });
+});
+app.get('/checker/result', needKey, (req, res) => {
+  const c = checks.get(String(req.query.code || '').toUpperCase());
+  if (!c || c.requester !== String(req.query.userId || '')) return res.status(404).json({ error: 'No such check.' });
+  res.json({ status: c.report ? 'done' : 'waiting', report: c.report, phase: c.phase });
+});
+// Public link in the DM: the checker program is attached to the GitHub release as MMMAutoChecker.exe
+app.get('/checker/exe', async (req, res) => {
+  try {
+    const { assets } = await latestRelease();
+    const asset = assets.find(a => /autochecker.*\.exe$/i.test(a.name));
+    if (!asset) return res.status(404).send('The checker is not available yet (the latest release has no MMMAutoChecker.exe). Tell the caster.');
+    if (req.method === 'HEAD') return res.status(200).end();
+    const first = await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'manual' });
+    const loc = first.headers.get('location');
+    if (first.status >= 300 && first.status < 400 && loc) return res.redirect(302, loc);
+    const r = first.ok ? first : await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'follow' });
+    res.setHeader('Content-Type', 'application/octet-stream'); res.setHeader('Content-Disposition', 'attachment; filename="MMMAutoChecker.exe"');
+    Readable.fromWeb(r.body).pipe(res);
+  } catch (e) { if (!res.headersSent) res.status(500).send('Download failed: ' + e.message); }
+});
+
 // ---------- casting mod: only MMM Officials can get it, and it is never a file you can copy ----------
 // Attach MMMOfficialCastingMod.dll to the GitHub release. The app asks for it here; the bot checks the Discord role first.
 async function requireOfficial(req, res) {
@@ -718,7 +755,7 @@ app.post('/preset/set', needKey, async (req, res) => {
 client.once('ready', async () => {
   console.log(`Bot online as ${client.user.tag}`);
   console.log(`Google config: client id starts ${envClean('GOOGLE_CLIENT_ID').slice(0, 12)}... | secret length ${envClean('GOOGLE_CLIENT_SECRET').length} | refresh token length ${refreshTokenClean().length} (starts "${refreshTokenClean().slice(0, 4)}")`);
-  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON(), checkCommand.toJSON(), autoRefCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message, /scores-check, /autoref code'); }
+  try { await (await client.guilds.fetch(GUILD_ID)).commands.set([lineUpCommand.toJSON(), sendAppCommand.toJSON(), checkCommand.toJSON()]); console.log('Slash commands registered: /line-up, /send-app-message, /scores-check'); }
   catch (e) { console.error('Could not register /line-up:', e.message); }
   getTeams(true).catch((e) => console.error('Teams:', e.message)); setInterval(() => getTeams(true).catch(() => {}), 10 * 60 * 1000);
   const server = app.listen(PORT, () => console.log(`API on :${PORT}`));
