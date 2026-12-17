@@ -6,7 +6,7 @@ const { joinVoiceChannel, entersState, VoiceConnectionStatus } = require('@disco
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
-const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize } = require('discord.js');
+const { Client, GatewayIntentBits, SlashCommandBuilder, MessageFlags, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, TextDisplayBuilder, SeparatorBuilder, SeparatorSpacingSize, AttachmentBuilder } = require('discord.js');
 const { parseMatchText, extractTimes } = require('./matchParser');
 
 const { DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, GUILD_ID, BOT_API_KEY, PORT = 3000 } = process.env;
@@ -230,7 +230,7 @@ app.post('/yt/start', needKey, async (req, res) => {
     const target = process.env.LIVE_CHANNEL_ID ? await client.channels.fetch(process.env.LIVE_CHANNEL_ID).catch(() => null)
       : (vcChannel ? guild.channels.cache.get(vcChannel) : null);
     if (target?.send) await target.send({ content: liveMsg, allowedMentions: { roles: pingRole ? [pingRole.id] : [] } }).catch(console.error);
-    res.json({ title, streamKey: stream.cdn.ingestionInfo.streamName, thumbOk: tr.ok });
+    res.json({ title, url: `https://www.youtube.com/watch?v=${b.id}`, streamKey: stream.cdn.ingestionInfo.streamName, thumbOk: tr.ok });
   } catch (e) { console.error('YouTube start failed:', e.message, e.reason || e.code || ''); res.status(500).json({ error: explainYt(e) }); }
 });
 
@@ -663,55 +663,119 @@ app.post('/checker/send', needKey, async (req, res) => {
     const text = platform === 'quest'
       ? `**MMM Auto Checker - ${phaseName}**\nPlease download this on your headset and run it.\nYour check code: **${code}**`
       : `**MMM Auto Checker - ${phaseName}**\nPlease download this and run it. It needs to be run as administrator.\nYour check code: **${code}** (the program will ask for it).\nIt lists the Gorilla Tag mods/plugins, injectors and programs on your PC and shows you exactly what it will send before it sends anything.`;
-    const url = platform === 'quest' ? questUrl : `${PUBLIC_URL}/checker/exe`;
+    const url = platform === 'quest' ? questUrl : `${PUBLIC_URL}/checker/exe/${code}`;
     const container = new ContainerBuilder().setAccentColor(0x00b0fc)
       .addTextDisplayComponents(new TextDisplayBuilder().setContent(text))
       .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
       .addActionRowComponents(new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(platform === 'quest' ? 'Download for Quest' : 'Download MMMAutoChecker.exe').setStyle(ButtonStyle.Link).setURL(url)));
     try { await user.send({ flags: MessageFlags.IsComponentsV2, components: [container] }); }
     catch { return res.status(502).json({ error: `Couldn't DM ${user.username} (their DMs are closed). Ask them to open DMs from server members, then send again.` }); }
-    checks.set(code, { target: user.id, requester: String(userId), platform, phase, expires: Date.now() + 2 * 60 * 60 * 1000, report: null });
+    checks.set(code, { downloads: 0, target: user.id, requester: String(userId), platform, phase, expires: Date.now() + 2 * 60 * 60 * 1000, report: null });
     console.log(`Checker sent to ${user.username} by ${me.user.username} (${platform})`);
     res.json({ code, username: user.username, phase });
   } catch (e) { console.error('/checker/send', e); res.status(500).json({ error: e.message }); }
 });
-app.get('/checker/info', (req, res) => { const c = checks.get(String(req.query.code || '').toUpperCase()); if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired).' }); res.json({ phase: c.phase === 'after' ? 'After Checks' : 'Before Checks' }); });
+app.get('/checker/info', (req, res) => { const c = checks.get(String(req.query.code || '').toUpperCase()); if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired).' }); c.joined = true; c.expires = Math.max(c.expires, Date.now() + 10 * 60 * 60 * 1000); res.json({ phase: c.phase === 'after' ? 'After Checks' : 'Before Checks' }); });
 // The player's program uploads its report here with the code from the DM. The code works once.
+// Defense in depth: the checker already strips personal details; this removes anything that slipped through before it is stored or shown.
+const scrub = (t) => String(t || '')
+  .replace(/([A-Za-z]:\\Users\\)[^\\\/:*?"<>|\r\n]+/gi, '$1<user>')
+  .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
+  .replace(/\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g, '<mac>')
+  .replace(/\b7656119\d{10}\b/g, '<steamid>');
 app.post('/checker/report', express.text({ type: '*/*', limit: '6mb' }), (req, res) => {
   const code = String(req.query.code || '').toUpperCase();
   const c = checks.get(code);
   if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired). Ask the caster to send a new one.' });
-  if (c.report) return res.status(409).json({ error: 'That code was already used.' });
-  c.report = String(req.body || '').slice(0, 5_000_000); c.at = Date.now();
+  if (c.report && req.query.final !== '1') return res.status(409).json({ error: 'That code was already used.' });
+  c.report = scrub(String(req.body || '').slice(0, 5_000_000)); c.at = Date.now(); if (req.query.final === '1') c.finalAt = Date.now();
   console.log(`Checker report received (${c.report.length} chars)`);
   res.json({ ok: true });
+  // the official who sent the check also gets a private DM: the Pass line, the reasons and the (redacted) report as a file
+  if (req.query.final === '1' || !c.dmSent) {
+    c.dmSent = true;
+    (async () => {
+      try {
+        const who = await client.users.fetch(c.requester);
+        const head = c.report.split('\n').filter(l => /^Pass:|^  - /.test(l)).slice(0, 25).join('\n');
+        await who.send({ content: `**MMM Auto Checker - ${c.phase === 'after' ? 'After' : 'Before'} Checks** result for <@${c.target}>${req.query.final === '1' ? ' (final)' : ''}\n\`\`\`\n${head.slice(0, 1500)}\n\`\`\``, files: [new AttachmentBuilder(Buffer.from(c.report, 'utf8'), { name: 'MMM_check_report.txt' })] });
+      } catch (e) { console.error('checker DM:', e.message); }
+    })();
+  }
+});
+// live dashboard lines from the running checker (can be sent many times), and the league's approved configuration for it
+app.post('/checker/status', express.text({ type: '*/*', limit: '100kb' }), (req, res) => {
+  const c = checks.get(String(req.query.code || '').toUpperCase());
+  if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'Invalid code.' });
+  c.live = scrub(String(req.body || '').slice(0, 20000)); res.json({ ok: true, over: !!c.over });
+});
+// Set these Railway variables (all optional):
+//  CHECKER_APPROVED_SHA256  comma-separated SHA-256 hashes of approved plugin/DLL files
+//  CHECKER_GAME_FILES       JSON {"Gorilla Tag_Data/Managed/Assembly-CSharp.dll":"<sha256>"}  (files that must be unmodified)
+//  CHECKER_STEAMVR_SETTINGS JSON {"steamvr":{"supersampleScale":1.0}}  (the values MMM wants)
+//  CHECKER_ADMIN_CODE       code only MMM administrators know (approve/restore items)
+app.get('/checker/policy', (req, res) => {
+  const c = checks.get(String(req.query.code || '').toUpperCase());
+  if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'Invalid code.' });
+  const json = (v) => { try { return v ? JSON.parse(v) : {}; } catch { return {}; } };
+  res.json({
+    approvedSha256: (process.env.CHECKER_APPROVED_SHA256 || '').split(',').map(x => x.trim()).filter(Boolean),
+    gameFiles: json(process.env.CHECKER_GAME_FILES),
+    steamvr: json(process.env.CHECKER_STEAMVR_SETTINGS),
+    adminHash: process.env.CHECKER_ADMIN_CODE ? crypto.createHash('sha256').update(process.env.CHECKER_ADMIN_CODE).digest('hex').toUpperCase() : ''
+  });
 });
 app.get('/checker/result', needKey, (req, res) => {
   const c = checks.get(String(req.query.code || '').toUpperCase());
   if (!c || c.requester !== String(req.query.userId || '')) return res.status(404).json({ error: 'No such check.' });
-  res.json({ status: c.report ? 'done' : 'waiting', report: c.report, phase: c.phase });
+  res.json({ status: c.report ? 'done' : 'waiting', report: c.report, phase: c.phase, live: c.live || null, over: !!c.over, final: !!c.finalAt, target: c.target });
+  if (c.over && c.finalAt && req.query.ack === '1') checks.delete(String(req.query.code || '').toUpperCase()); // the official has it; nothing is kept on the server
+});
+// Scrim Over: tells the player's checker to send its final report and remove itself. Only the official who sent the check can do it.
+app.post('/checker/over', needKey, (req, res) => {
+  const { userId, code, all } = req.body || {};
+  let n = 0;
+  for (const [k, c] of checks) {
+    if (c.requester !== String(userId || '')) continue;
+    if (all || k === String(code || '').toUpperCase()) { c.over = true; n++; }
+  }
+  if (!n) return res.status(404).json({ error: 'No active check found.' });
+  res.json({ ok: true, count: n });
+});
+// the player's checker asks this every few seconds
+app.get('/checker/poll', (req, res) => {
+  const c = checks.get(String(req.query.code || '').toUpperCase());
+  if (!c) return res.json({ over: false, missing: true });
+  res.json({ over: !!c.over });
 });
 // Public link in the DM: the checker program is attached to the GitHub release as MMMAutoChecker.exe.
 // The link opens a page that stays open and explains what is happening; the file itself comes from /checker/exe/file.
 const chkPage = (body) => `<body style="font-family:sans-serif;background:#080c14;color:#fff;text-align:center;padding:80px 20px">${body}</body>`;
-app.get('/checker/exe', async (req, res) => {
+// The download link only works with a live check code: not after the check is over, not after the player has started the program (they already have it), and at most 3 times.
+const chkDownloadOk = (code) => { const c = checks.get(String(code || '').toUpperCase()); return !!c && c.expires > Date.now() && !c.over && !c.joined && (c.downloads || 0) < 3 ? c : null; };
+const chkGone = (res) => res.status(410).set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }).type('html').send(chkPage('<h2>This download link is no longer valid</h2><p>Ask the MMM official for a new check.</p>'));
+app.get('/checker/exe', (req, res) => chkGone(res)); // the old public link is gone for good
+app.get('/checker/exe/:code', async (req, res) => {
+  if (!chkDownloadOk(req.params.code)) return chkGone(res);
   res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
   let found = false;
   try { found = (await latestRelease()).assets.some(a => /autochecker.*\.exe$/i.test(a.name)); } catch (e) { console.error('/checker/exe release lookup:', e.message); }
   console.log(`/checker/exe page opened (${req.method}) - file ${found ? 'found' : 'MISSING'} on the latest release`);
   if (!found) return res.status(404).send(chkPage('<h2>The MMM Auto Checker is not available yet</h2><p>The latest release has no MMMAutoChecker.exe. Tell the official who sent you this.</p>'));
   res.send(chkPage(`<h2>Your MMM Auto Checker download is starting…</h2>
-<p>If nothing happens in a few seconds, <a style="color:#00b0fc" href="/checker/exe/file">click here to download it</a>.</p>
+<p>If nothing happens in a few seconds, <a style="color:#00b0fc" href="/checker/exe/${req.params.code}/file">click here to download it</a>.</p>
 <p style="color:#9aa4b5;max-width:560px;margin:24px auto">Your browser or Windows may warn about this file because it is new and asks for administrator rights. In Chrome/Edge choose <b>Keep</b> (or the ⋯ menu → Keep), and if Windows SmartScreen appears choose <b>More info → Run anyway</b>.</p>
-<script>setTimeout(function(){location.href='/checker/exe/file'},800)</script>`));
+<script>setTimeout(function(){location.href='/checker/exe/${req.params.code}/file'},800)</script>`));
 });
-app.get('/checker/exe/file', async (req, res) => {
-  console.log(`/checker/exe/file requested (${req.method})`);
+app.get('/checker/exe/:code/file', async (req, res) => {
+  console.log(`/checker/exe file requested (${req.method})`);
+  const chk = chkDownloadOk(req.params.code); if (!chk) return chkGone(res);
   try {
     const { assets } = await latestRelease();
     const asset = assets.find(a => /autochecker.*\.exe$/i.test(a.name));
     if (!asset) return res.status(404).send('The latest release has no MMMAutoChecker.exe attached.');
     if (req.method === 'HEAD') return res.status(200).end();
+    chk.downloads = (chk.downloads || 0) + 1;
     // streamed straight through this server (no redirect to another site, which some browsers/networks block)
     const r = await fetch(asset.url, { headers: ghHeaders('application/octet-stream'), redirect: 'follow' });
     if (!r.ok) { console.error('/checker/exe: GitHub answered', r.status); return res.status(500).send(`Could not download (GitHub said ${r.status}). Tell the official.`); }
