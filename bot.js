@@ -668,11 +668,25 @@ app.post('/checker/send', needKey, async (req, res) => {
       .addTextDisplayComponents(new TextDisplayBuilder().setContent(text))
       .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
       .addActionRowComponents(new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(platform === 'quest' ? 'Download for Quest' : 'Download MMMAutoChecker.exe').setStyle(ButtonStyle.Link).setURL(url)));
+    let viaChannel = false;
     try { await user.send({ flags: MessageFlags.IsComponentsV2, components: [container] }); }
-    catch { return res.status(502).json({ error: `Couldn't DM ${user.username} (their DMs are closed). Ask them to open DMs from server members, then send again.` }); }
+    catch (dmErr) {
+      // DMs closed: post the same message in the staff channel (CHECKER_FALLBACK_CHANNEL) and ping the player, so staff can forward it
+      console.log(`Checker DM to ${user.username} failed (${dmErr.code || dmErr.message}) - DM closed. Trying the fallback channel.`);
+      const chId = process.env.CHECKER_FALLBACK_CHANNEL;
+      const ch = chId ? await client.channels.fetch(chId).catch(() => null) : null;
+      if (!ch || !ch.isTextBased()) return res.status(502).json({ error: `Couldn't DM ${user.username} (their DMs are closed), and no fallback channel is set. Add CHECKER_FALLBACK_CHANNEL (a channel ID) on Railway, or ask them to open DMs.` });
+      const pingBox = new ContainerBuilder().setAccentColor(0x00b0fc)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`<@${user.id}> - your DMs are closed, so your check is posted here. **Staff: please forward this message to ${user.username}.**\n\n${text}`))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addActionRowComponents(new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel(platform === 'quest' ? 'Download for Quest' : 'Download MMMAutoChecker.exe').setStyle(ButtonStyle.Link).setURL(url)));
+      try { await ch.send({ flags: MessageFlags.IsComponentsV2, components: [pingBox], allowedMentions: { users: [user.id] } }); }
+      catch (e2) { return res.status(502).json({ error: `Couldn't DM ${user.username} and couldn't post in the fallback channel (${e2.message}). Check the bot can view and send in that channel.` }); }
+      viaChannel = true;
+    }
     checks.set(code, { downloads: 0, target: user.id, requester: String(userId), platform, phase, expires: Date.now() + 2 * 60 * 60 * 1000, report: null });
-    console.log(`Checker sent to ${user.username} by ${me.user.username} (${platform})`);
-    res.json({ code, username: user.username, phase });
+    console.log(`Checker sent to ${user.username} by ${me.user.username} (${platform})${viaChannel ? ' via the fallback channel' : ''}`);
+    res.json({ code, username: user.username, phase, viaChannel });
   } catch (e) { console.error('/checker/send', e); res.status(500).json({ error: e.message }); }
 });
 app.get('/checker/info', (req, res) => { const c = checks.get(String(req.query.code || '').toUpperCase()); if (!c || c.expires < Date.now()) return res.status(404).json({ error: 'That code is not valid (or it expired).' }); c.joined = true; c.expires = Math.max(c.expires, Date.now() + 10 * 60 * 60 * 1000); res.json({ phase: c.phase === 'after' ? 'After Checks' : 'Before Checks' }); });
