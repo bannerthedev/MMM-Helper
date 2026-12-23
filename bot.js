@@ -56,9 +56,21 @@ app.post('/auth/discord', async (req, res) => {
     const c = newCode();
     codes.set(me.id, { code: c, expires: Date.now() + 5 * 60 * 1000, user });
     tries.delete(me.id);
-    await member.send(`# MMM Official  App — Sign-in Code\n## ||${c}||\nThis code expires in **5 minutes** and only works once. If you didn't try to sign in, you can ignore this.`)
-      .catch(() => { throw new Error('dm'); });
-    res.json({ userId: me.id, username: user.username });
+    let viaChannel = false;
+    try {
+      await member.send(`# MMM Official  App — Sign-in Code\n## ||${c}||\nThis code expires in **5 minutes** and only works once. If you didn't try to sign in, you can ignore this.`);
+    } catch (dmErr) {
+      // DMs closed: post the code in the staff channel and ping the person. Staff forward it. The message deletes itself after 5 minutes or as soon as the code is used.
+      console.log(`DM closed for ${handle} (${dmErr.code || dmErr.message}) - posting the sign-in code in the fallback channel.`);
+      const chId = process.env.DM_FALLBACK_CHANNEL || process.env.CHECKER_FALLBACK_CHANNEL;
+      const ch = chId ? await client.channels.fetch(chId).catch(() => null) : null;
+      if (!ch || !ch.isTextBased()) throw new Error('dm');
+      const msg = await ch.send({ content: `<@${me.id}> your DMs are closed, so your MMM Official App sign-in code is here. **Staff: please forward this to ${handle} only.**\n## ||${c}||\nExpires in 5 minutes, works once. This message deletes itself.`, allowedMentions: { users: [me.id] } }).catch(() => { throw new Error('dm'); });
+      viaChannel = true;
+      const cur = codes.get(me.id); if (cur) cur.channelMsg = msg;
+      setTimeout(() => msg.delete().catch(() => {}), 5 * 60 * 1000);
+    }
+    res.json({ userId: me.id, username: user.username, viaChannel });
   } catch (e) {
     console.error(e);
     res.status(e.message === 'dm' ? 403 : 500).json({ error: e.message === 'dm'
@@ -73,7 +85,7 @@ app.post('/auth/verify', (req, res) => {
   if (n > 5) { codes.delete(userId); return res.status(429).json({ error: 'Too many attempts. Sign in again.' }); }
   if (!entry || Date.now() > entry.expires) return res.status(400).json({ error: 'That code expired. Sign in again.' });
   if (String(code).toUpperCase() !== entry.code) return res.status(400).json({ error: 'Wrong code.' });
-  codes.delete(userId); // single use
+  entry.channelMsg?.delete().catch(() => {}); codes.delete(userId); // single use (and the channel copy, if there was one, is removed)
   res.json({ user: entry.user });
 });
 
